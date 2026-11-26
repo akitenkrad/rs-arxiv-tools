@@ -29,7 +29,8 @@ pub const MAX_RESULTS_PER_REQUEST: u64 = 2000;
 /// seconds from a single source.
 pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(3);
 
-/// How long a single request may take before it is abandoned, by default.
+/// The default timeout for connecting and stalled reads, and for a query as a
+/// whole.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many times a retriable response is retried, by default.
@@ -94,6 +95,27 @@ const DEFAULT_PAGE_SIZE: u64 = 200;
 /// How many names to try before giving up on finding a free staging file.
 const STAGING_NAME_ATTEMPTS: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchAllAction {
+    Continue,
+    Done,
+    RetryEmpty,
+}
+
+fn fetch_all_action(requested_offset: u64, next_offset: u64, page: &Page) -> FetchAllAction {
+    if page.papers.is_empty() {
+        if requested_offset < page.total_results {
+            FetchAllAction::RetryEmpty
+        } else {
+            FetchAllAction::Done
+        }
+    } else if next_offset >= page.total_results {
+        FetchAllAction::Done
+    } else {
+        FetchAllAction::Continue
+    }
+}
+
 fn default_user_agent() -> String {
     format!(
         "{}/{} (+{})",
@@ -128,6 +150,7 @@ fn default_user_agent() -> String {
 #[derive(Clone, Debug)]
 pub struct Client {
     http: reqwest::Client,
+    timeout: Duration,
     min_interval: Duration,
     max_retries: u32,
     max_response_size: u64,
@@ -193,8 +216,9 @@ impl Client {
     /// # Errors
     /// Besides the usual request errors, returns [`Error::Parse`] if the feed
     /// disagrees with the paging this method asked for — a `startIndex` that
-    /// is not the requested offset, or more entries than were requested. Both
-    /// would mean the collected papers have gaps or duplicates.
+    /// is not the requested offset, more entries than were requested, or an
+    /// empty page before `totalResults` after all retries. These would mean
+    /// the collected papers have gaps or duplicates.
     pub async fn fetch_all(&self, query: &ArXiv, limit: Option<u64>) -> Result<Vec<Paper>> {
         // Each page is a request this method builds itself, so the caller's
         // own settings would otherwise never be validated. Rendering the URL
@@ -208,6 +232,7 @@ impl Client {
 
         let mut collected: Vec<Paper> = Vec::new();
         let mut offset = query.start.unwrap_or(0);
+        let mut empty_retries = 0;
 
         loop {
             let requested = match limit {
@@ -221,7 +246,8 @@ impl Client {
                 None => page_size,
             };
 
-            let request = query.clone().start(offset).max_results(requested);
+            let requested_offset = offset;
+            let request = query.clone().start(requested_offset).max_results(requested);
             let page = self.fetch_page(&request).await?;
             let fetched = page.papers.len() as u64;
 
@@ -255,23 +281,35 @@ impl Client {
                 }
             }
 
-            collected.extend(page.papers);
             // Advance from the offset the feed reported rather than our own
             // bookkeeping. The check above makes them equal, which is exactly
             // the invariant that keeps the pages contiguous.
-            offset = page.start_index.checked_add(fetched).ok_or_else(|| {
+            let next_offset = page.start_index.checked_add(fetched).ok_or_else(|| {
                 Error::Parse(format!(
                     "the feed reports startIndex {} with {fetched} entries, which is \
                      past the end of the number line",
                     page.start_index
                 ))
             })?;
+            let action = fetch_all_action(requested_offset, next_offset, &page);
+            collected.extend(page.papers);
 
-            // arXiv stops sending entries once the offset passes the end of
-            // the result set; that and reaching `total_results` are the only
-            // two ways this loop ends, so it cannot spin without progress.
-            if fetched == 0 || offset >= page.total_results {
-                break;
+            match action {
+                FetchAllAction::Continue => {
+                    offset = next_offset;
+                    empty_retries = 0;
+                }
+                FetchAllAction::Done => break,
+                FetchAllAction::RetryEmpty if empty_retries < self.max_retries => {
+                    empty_retries += 1;
+                }
+                FetchAllAction::RetryEmpty => {
+                    return Err(Error::Parse(format!(
+                        "the arXiv API returned an empty page at offset {requested_offset} even \
+                         though it reports total_results {}, after {empty_retries} retries",
+                        page.total_results
+                    )));
+                }
             }
         }
 
@@ -292,7 +330,7 @@ impl Client {
     pub async fn download_pdf(&self, paper: &Paper) -> Result<Vec<u8>> {
         let url = pdf_url_of(paper)?;
         let limit = self.max_response_size;
-        self.with_retries(url, move |mut response| async move {
+        self.with_retries(url, None, move |mut response| async move {
             ensure_pdf_content_type(&response)?;
             let bytes = read_capped(&mut response, limit).await?;
             ensure_pdf_signature(&bytes)?;
@@ -330,7 +368,7 @@ impl Client {
         // destination cannot interleave their writes. `Staged` removes that
         // file on every path out of here except a completed rename.
         let (staged, written) = self
-            .with_retries(url, |mut response| async move {
+            .with_retries(url, None, |mut response| async move {
                 ensure_pdf_content_type(&response)?;
                 let (staged, file) = create_staging_file(path).await?;
                 let written = stream_pdf(&mut response, staged.path(), file, limit).await?;
@@ -352,7 +390,7 @@ impl Client {
         // decoding here rather than through `Response::text()` means invalid
         // bytes are reported instead of being replaced with U+FFFD and handed
         // to the XML parser as if they were content.
-        self.with_retries(url, move |mut response| async move {
+        self.with_retries(url, Some(self.timeout), move |mut response| async move {
             let bytes = read_capped(&mut response, limit).await?;
             String::from_utf8(bytes).map_err(|e| {
                 Attempt::Fatal(Error::Parse(format!(
@@ -369,7 +407,12 @@ impl Client {
     /// transport failure *during* the body transfer is retried too — on a
     /// slow feed or a multi-megabyte PDF that is the likelier failure than a
     /// refused connection.
-    async fn with_retries<T, F, Fut>(&self, url: &str, mut handle: F) -> Result<T>
+    async fn with_retries<T, F, Fut>(
+        &self,
+        url: &str,
+        total_timeout: Option<Duration>,
+        mut handle: F,
+    ) -> Result<T>
     where
         F: FnMut(reqwest::Response) -> Fut,
         Fut: Future<Output = std::result::Result<T, Attempt>>,
@@ -378,7 +421,11 @@ impl Client {
         loop {
             self.wait_for_slot().await;
 
-            let mut response = match self.http.get(url).send().await {
+            let mut request = self.http.get(url);
+            if let Some(timeout) = total_timeout {
+                request = request.timeout(timeout);
+            }
+            let mut response = match request.send().await {
                 Ok(response) => response,
                 Err(e) => {
                     // Timeouts, refused connections and bodies cut short are
@@ -871,7 +918,12 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the per-request timeout. Defaults to [`DEFAULT_TIMEOUT`].
+    /// Sets the timeout used for connections, stalled response reads, and API
+    /// queries. Defaults to [`DEFAULT_TIMEOUT`].
+    ///
+    /// An API query must finish within this duration in total. PDF downloads
+    /// have no total-time limit, but connecting and any interval with no body
+    /// data must each finish within it.
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -906,11 +958,10 @@ impl ClientBuilder {
     /// Retried failures are 5xx and 429 responses, connection failures and
     /// timeouts. Values above [`MAX_RETRIES_LIMIT`] are clamped to it.
     ///
-    /// Retries are not free in wall-clock time: a request that keeps timing
-    /// out costs up to `(max_retries + 1) × timeout` plus the backoff between
-    /// attempts, which with the defaults is around two and a half minutes
-    /// before the error surfaces. Lower this, or the
-    /// [`timeout`](ClientBuilder::timeout), if a caller needs to fail faster.
+    /// Retries are not free in wall-clock time: a query that keeps timing out
+    /// costs up to `(max_retries + 1) × timeout` plus the backoff between
+    /// attempts. A PDF download has no total-time limit, so its timeout only
+    /// fires when connecting or when no body data arrives for that long.
     #[must_use]
     pub fn max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries.min(MAX_RETRIES_LIMIT);
@@ -924,12 +975,14 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         let http = reqwest::Client::builder()
             .user_agent(self.user_agent)
-            .timeout(self.timeout)
+            .connect_timeout(self.timeout)
+            .read_timeout(self.timeout)
             .build()
             .map_err(|e| Error::ClientInit(e.to_string()))?;
 
         Ok(Client {
             http,
+            timeout: self.timeout,
             min_interval: self.min_interval,
             max_retries: self.max_retries,
             max_response_size: self.max_response_size,
@@ -951,6 +1004,90 @@ pub(crate) fn shared() -> Result<&'static Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page_with(papers: usize, total_results: u64, start_index: u64) -> Page {
+        Page {
+            papers: vec![Paper::default(); papers],
+            total_results,
+            start_index,
+            items_per_page: papers as u64,
+        }
+    }
+
+    #[test]
+    fn an_empty_page_before_the_reported_end_is_retried() {
+        let page = page_with(0, 20, 10);
+        assert_eq!(fetch_all_action(10, 10, &page), FetchAllAction::RetryEmpty);
+    }
+
+    #[test]
+    fn an_empty_page_at_or_beyond_the_reported_end_is_done() {
+        for (offset, total_results) in [(0, 0), (20, 20), (21, 20)] {
+            let page = page_with(0, total_results, total_results);
+            assert_eq!(
+                fetch_all_action(offset, total_results, &page),
+                FetchAllAction::Done,
+                "offset {offset}, total_results {total_results}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nonempty_page_continues_until_the_reported_end() {
+        assert_eq!(
+            fetch_all_action(0, 5, &page_with(5, 10, 0)),
+            FetchAllAction::Continue
+        );
+        assert_eq!(
+            fetch_all_action(5, 10, &page_with(5, 10, 5)),
+            FetchAllAction::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pdf_download_can_outlast_the_timeout_while_data_keeps_arriving() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = b"%PDF-1.7\nslow body\n";
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            for chunk in body.chunks(3) {
+                stream.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        });
+
+        let client = Client::builder()
+            .timeout(Duration::from_millis(300))
+            .min_interval(Duration::ZERO)
+            .max_retries(0)
+            .build()
+            .unwrap();
+        let paper = Paper {
+            pdf_url: format!("http://{address}/paper.pdf"),
+            ..Paper::default()
+        };
+
+        let downloaded = client.download_pdf(&paper).await.unwrap();
+        assert_eq!(downloaded, body);
+        server.await.unwrap();
+    }
 
     #[test]
     fn default_user_agent_identifies_the_crate() {

@@ -70,6 +70,12 @@ async fn main() -> Result<(), arxiv_tools::Error> {
 
 ## Timeouts and retries
 
+`timeout` has two related roles. API queries must complete within it in total,
+as in earlier releases. It also limits connection setup and each period spent
+waiting for more response data. PDF downloads have no total-time limit: a
+download may take longer than `timeout` as long as data continues to arrive
+and no individual read stalls for that long.
+
 `5xx` and `429` responses, connection failures and timeouts are retried up to
 `max_retries` times, capped at `MAX_RETRIES_LIMIT`. The whole attempt is
 retried, including reading the response body — on a slow feed or a large PDF
@@ -81,10 +87,11 @@ all: the wait comes back on `Error::Status` so you can decide whether to sit
 through it. Without a `Retry-After`, the backoff grows geometrically from
 `min_interval`.
 
-Retries are not free in wall-clock time. A request that keeps timing out costs
-up to `(max_retries + 1) × timeout` plus the backoff between attempts — around
-two and a half minutes with the defaults. Lower `timeout` or `max_retries` if a
-caller needs to fail faster.
+Retries are not free in wall-clock time. An API query that keeps timing out
+costs up to `(max_retries + 1) × timeout` plus the backoff between attempts —
+around two and a half minutes with the defaults. A PDF download has no finite
+total-time bound, but a stalled connection or read is retried under the same
+policy. Lower `timeout` or `max_retries` if a caller needs to fail faster.
 
 ## Response size
 

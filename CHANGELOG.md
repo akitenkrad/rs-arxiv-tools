@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `Client::fetch_all` now retries transient empty pages before `totalResults`
+  and reports a parse error instead of silently returning an incomplete set.
+- Queries with an `id_list` now request enough results for every identifier by
+  default, capped at the arXiv per-request limit of 2000.
+- PDF downloads no longer use the query-wide total timeout; they retain
+  connection and stalled-read timeouts while allowing long transfers to
+  complete.
+
 ## [2.0.0] - 2026-08-21
 
 The first release since 1.2.0 (January 2026). It is a breaking one: 1.2.0

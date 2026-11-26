@@ -151,7 +151,9 @@ impl ArXiv {
     /// Renders the request URL.
     ///
     /// This is the whole request, so it doubles as a way to inspect a query
-    /// before sending it.
+    /// before sending it. When an `id_list` is present and `max_results` was
+    /// not set explicitly, the URL requests one result per identifier, capped
+    /// at [`MAX_RESULTS_PER_REQUEST`].
     ///
     /// # Errors
     /// Returns [`Error::InvalidParam`] if the query would select nothing (no
@@ -180,7 +182,12 @@ impl ArXiv {
             check_arxiv_id(id)?;
         }
 
-        if let Some(max_results) = self.max_results {
+        let max_results = self.max_results.or_else(|| {
+            (!self.id_list.is_empty())
+                .then(|| self.id_list.len().min(MAX_RESULTS_PER_REQUEST as usize) as u64)
+        });
+
+        if let Some(max_results) = max_results {
             // arXiv answers max_results=0 with HTTP 500, and `query_all` used
             // to read the same 0 as a page size of 1 and fetch everything.
             if max_results == 0 {
@@ -210,7 +217,7 @@ impl ArXiv {
             if let Some(start) = self.start {
                 pairs.append_pair("start", &start.to_string());
             }
-            if let Some(max_results) = self.max_results {
+            if let Some(max_results) = max_results {
                 pairs.append_pair("max_results", &max_results.to_string());
             }
             if let Some(sort_by) = self.sort_by {
@@ -343,7 +350,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             decoded_query(&url),
-            vec![("id_list".to_string(), "1706.03762,1810.04805".to_string())]
+            vec![
+                ("id_list".to_string(), "1706.03762,1810.04805".to_string()),
+                ("max_results".to_string(), "2".to_string()),
+            ]
         );
     }
 
@@ -358,8 +368,48 @@ mod tests {
             vec![
                 ("search_query".to_string(), r#"ti:"bert""#.to_string()),
                 ("id_list".to_string(), "1810.04805".to_string()),
+                ("max_results".to_string(), "1".to_string()),
             ]
         );
+    }
+
+    fn ids(count: usize) -> Vec<String> {
+        (1..=count).map(|n| format!("2401.{n:05}")).collect()
+    }
+
+    #[test]
+    fn id_list_sets_an_implicit_max_results_large_enough_for_every_id() {
+        let url = ArXiv::from_id_list(ids(11)).url().unwrap();
+        assert!(decoded_query(&url).contains(&("max_results".to_string(), "11".to_string())));
+    }
+
+    #[test]
+    fn an_explicit_max_results_takes_priority_over_the_id_list_length() {
+        let url = ArXiv::from_id_list(ids(12)).max_results(7).url().unwrap();
+        assert!(decoded_query(&url).contains(&("max_results".to_string(), "7".to_string())));
+    }
+
+    #[test]
+    fn the_implicit_id_list_max_results_is_capped_at_the_api_limit() {
+        let url = ArXiv::from_id_list(ids(MAX_RESULTS_PER_REQUEST as usize + 1))
+            .url()
+            .unwrap();
+        assert!(decoded_query(&url).contains(&(
+            "max_results".to_string(),
+            MAX_RESULTS_PER_REQUEST.to_string()
+        )));
+    }
+
+    #[test]
+    fn an_explicit_page_size_overrides_the_implicit_id_list_limit() {
+        let url = ArXiv::from_id_list(ids(MAX_RESULTS_PER_REQUEST as usize + 1))
+            .start(MAX_RESULTS_PER_REQUEST)
+            .max_results(200)
+            .url()
+            .unwrap();
+        let query = decoded_query(&url);
+        assert!(query.contains(&("start".to_string(), MAX_RESULTS_PER_REQUEST.to_string())));
+        assert!(query.contains(&("max_results".to_string(), "200".to_string())));
     }
 
     #[test]

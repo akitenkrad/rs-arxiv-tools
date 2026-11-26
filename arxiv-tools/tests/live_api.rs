@@ -79,6 +79,20 @@ async fn id_list_fetches_exactly_the_requested_papers() {
 }
 
 #[tokio::test]
+async fn id_list_fetches_more_than_the_api_default_page_size() {
+    let ids: Vec<String> = (1..=12).map(|n| format!("2401.{n:05}")).collect();
+    let papers = ArXiv::from_id_list(&ids).query().await.unwrap();
+
+    assert_eq!(papers.len(), ids.len());
+    for id in ids {
+        assert!(
+            papers.iter().any(|paper| paper.id.contains(&id)),
+            "missing {id}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn journal_ref_and_doi_come_back_populated() {
     // Regression: 1.x returned "\n  " for every journal_ref, and put the DOI
     // resolver URL in `doi` rather than the DOI itself.

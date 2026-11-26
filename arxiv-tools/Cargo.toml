@@ -24,8 +24,8 @@ tokio.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
-# The test harness needs a runtime; the library itself only uses `tokio::time`.
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+# The test harness needs a runtime and a local TCP listener.
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"] }
 
 [package.metadata.release]
 tag = true
