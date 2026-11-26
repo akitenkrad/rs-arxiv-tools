@@ -188,6 +188,10 @@ async fn main() -> Result<(), arxiv_tools::Error> {
 `id_list` と `search_query` を併用すると，列挙した論文をそのクエリで絞り込み
 ます．これは arXiv API の仕様どおりの挙動です．
 
+`max_results` を自分で指定しない限り，`id_list` を持つクエリは ID の数だけ
+（1 リクエストの上限 2000 件まで）結果を要求します．指定しないと arXiv は既定の
+10 件で打ち切り，長いリストの残りが黙って欠けます．
+
 ## ページング
 
 1 リクエストで返るのは最大 2000 件です．`query_page` はフィードが報告する
@@ -214,6 +218,10 @@ async fn main() -> Result<(), arxiv_tools::Error> {
 `query_all` では `max_results` が **1 ページあたりの件数**，`limit` 引数が
 **合計件数**です．`None` を渡すと全件取得になりますが，返るまで全件をメモリ上に
 保持するため，先に `total_results` を確認してください．
+
+arXiv は `total_results` に達する前に空のページを返すことがあります．
+`query_all` はそのページをクライアントの `max_retries` 回まで取り直し，
+それでも空なら，欠けたリストを返さずに `Error::Parse` を返します．
 
 リクエストは 3 秒間隔で送られるため，大きな `query_all` は設計上時間がかかり
 ます．[クライアントの設定](client.ja.md)を参照してください．

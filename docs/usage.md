@@ -188,6 +188,11 @@ async fn main() -> Result<(), arxiv_tools::Error> {
 Combining an `id_list` with a `search_query` filters the listed papers by that
 query, which is how the arXiv API defines the two together.
 
+Unless you set `max_results` yourself, a query with an `id_list` asks for one
+result per identifier, up to the 2000-per-request limit. Without that, arXiv
+falls back to its default page size of 10 and silently drops the rest of a
+longer list.
+
 ## Paging
 
 One request returns at most 2000 papers. `query_page` gives you the counters
@@ -214,6 +219,11 @@ async fn main() -> Result<(), arxiv_tools::Error> {
 In `query_all`, `max_results` is the size of each page and the `limit`
 argument is the total. Passing `None` means every match — everything is held
 in memory until the call returns, so check `total_results` first.
+
+arXiv occasionally answers with an empty page before reaching
+`total_results`. `query_all` requests that page again, up to the client's
+`max_retries`, and if it stays empty returns `Error::Parse` rather than a
+silently incomplete list.
 
 Requests are spaced three seconds apart, so a large `query_all` takes a while
 by design. See [Configuring the client](client.md).
